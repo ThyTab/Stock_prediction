@@ -1,0 +1,26 @@
+# Generated reports
+report/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Virtual environment
+venv/
+.venv/
+
+# IDE
+.vscode/
+.idea/
+
+# Environment secrets
+.env
+
+# Models (downloaded at runtime)
+model/
+
+# data
+data/
+
+# output
+output/

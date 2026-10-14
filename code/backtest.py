@@ -23,12 +23,7 @@ from config import *
 
 class BacktestEngine:
     """
-    股票回测引擎。
-
-    用法:
-      engine = BacktestEngine(initial_capital=1000000, top_n=20, top_k=2)
-      engine.run(predictions_df, daily_data_df)
-      metrics = engine.summary()
+    股票回测引擎
     """
 
     def __init__(self, initial_capital=INITIAL_CAPITAL, top_n=TOP_N, top_k=TOP_K,
@@ -129,10 +124,7 @@ class BacktestEngine:
                 cost = max_shares * buy_price * (1 + self.commission)
 
             self.cash -= cost
-            self.holdings[code] = {
-                "shares": max_shares,
-                "cost": buy_price,
-            }
+            self.holdings[code] = {"shares": max_shares, "cost": buy_price}
             self.trades.append({
                 "date": date, "ts_code": code, "action": "BUY",
                 "price": buy_price, "shares": max_shares,
@@ -261,7 +253,7 @@ class BacktestEngine:
         sharpe = (mu / sigma) * np.sqrt(250) if sigma > 0 else 0
 
         # 最大回撤
-        cumulative = np.cumprod(1 + np.array(self.daily_returns))
+        cumulative = np.concatenate([[1.0], np.cumprod(1 + np.array(self.daily_returns))])
         peak = np.maximum.accumulate(cumulative)
         drawdown = (cumulative - peak) / peak
         max_dd = drawdown.min()
@@ -344,7 +336,7 @@ def run_backtest(model, X, y, meta, df, stock_codes, device=DEVICE):
     with torch.no_grad():
         for X_batch, _ in loader:
             X_batch = X_batch.to(device)
-            pred = model(X_batch)
+            pred, _ = model(X_batch)
             all_preds.append(pred.cpu().numpy())
 
     preds = np.concatenate(all_preds)

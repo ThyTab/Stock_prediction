@@ -68,11 +68,47 @@ def compute_ic(scores, returns, dates, method="spearman"):
 def compute_direction_accuracy(scores, returns):
     """
     计算方向胜率: 预测方向 (score > 0 表示涨) 与实际方向 (return > 0) 一致的比率。
+    注意: 模型训练于截面标准化标签, score>0 含义是"优于当日平均", 与绝对涨跌有差异。
     """
     pred_dir = scores > 0
     true_dir = returns > 0
     accuracy = (pred_dir == true_dir).mean()
     return accuracy
+
+
+def compute_per_day_ranking_accuracy(scores, returns, dates, top_frac=0.3):
+    """
+    每日排名准确率: 在每个交易日, 模型得分最高的 top_frac 股票的平均收益
+    是否高于得分最低的 top_frac 股票。这是对实战选股更有意义的指标。
+
+    返回:
+      accuracy: 高分组收益 > 低分组收益的天数占比
+      avg_spread: 平均多空收益差
+    """
+    df = pd.DataFrame({
+        "date": pd.to_datetime(dates),
+        "score": scores,
+        "ret": returns,
+    })
+
+    wins = 0
+    spreads = []
+    total_days = 0
+    for date, group in df.groupby("date"):
+        if len(group) < 10:
+            continue
+        group = group.sort_values("score", ascending=False)
+        n_top = max(1, int(len(group) * top_frac))
+        top_ret = group.head(n_top)["ret"].mean()
+        bottom_ret = group.tail(n_top)["ret"].mean()
+        if top_ret > bottom_ret:
+            wins += 1
+        spreads.append(top_ret - bottom_ret)
+        total_days += 1
+
+    accuracy = wins / total_days if total_days > 0 else 0.5
+    avg_spread = np.mean(spreads) if spreads else 0
+    return accuracy, avg_spread
 
 
 def compute_quantile_returns(scores, returns, dates, n_quantiles=5):
@@ -112,7 +148,7 @@ def compute_quantile_returns(scores, returns, dates, n_quantiles=5):
     return quantile_returns, avg_returns
 
 
-def print_evaluation(ic_summary, direction_acc, quantile_avg_returns=None):
+def print_evaluation(ic_summary, direction_acc, quantile_avg_returns=None, ranking_acc=None, avg_spread=None):
     """格式化打印评估结果"""
     print(f"\n{'='*50}")
     print("模型评估结果")
@@ -123,6 +159,10 @@ def print_evaluation(ic_summary, direction_acc, quantile_avg_returns=None):
     print(f"IC > 0 率:   {ic_summary['IC > 0 Ratio']:.2%}")
     print(f"有效天数:    {ic_summary['Num Days']}")
     print(f"方向胜率:    {direction_acc:.4f}")
+    if ranking_acc is not None:
+        print(f"排名胜率:    {ranking_acc:.4f}  (每日Top得分 > Bottom得分的比例)")
+    if avg_spread is not None:
+        print(f"平均多空差:  {avg_spread:.6f}")
 
     if quantile_avg_returns is not None:
         print(f"\n分层收益 (低分 -> 高分):")
@@ -140,8 +180,9 @@ def evaluate_model(model, X, y, meta, device=DEVICE):
 
     参数:
       model: 训练好的 PyTorch 模型
-      X, y:  特征和标签 (y 应为截面标准化后的标签 label_cs)
-      meta:  元信息列表 (包含 trade_date 和 ts_code), 长度须与 X 一致
+      X, y:  特征和标签 (y 为截面标准化后的标签 label_cs)
+      meta:  元信息列表 (含 trade_date, ts_code, label_raw)
+             注意: meta 必须包含 "label_raw" 键以提供原始收益率
 
     返回:
       ic_series, ic_summary, direction_acc, quantile_returns, avg_returns
@@ -160,22 +201,20 @@ def evaluate_model(model, X, y, meta, device=DEVICE):
     with torch.no_grad():
         for X_batch, _ in loader:
             X_batch = X_batch.to(device)
-            pred = model(X_batch)
+            pred, _ = model(X_batch)
             all_preds.append(pred.cpu().numpy())
 
     preds = np.concatenate(all_preds)
 
-    # 提取日期和原始收益率
+    # 提取日期和原始收益率 (使用 label_raw 而非 label_cs, 确保评估指标有实际意义)
     dates = [m["trade_date"] for m in meta]
-    # 注意: y 是截面标准化后的, 需要使用原始收益率
-    # 这里用 y 作为近似 (如果用了 label_cs, 则方向相同但量级不同)
-    # 更准确的做法是从 df 里取 label_raw, 这里简化处理
-    raw_returns = y  # 如果 label 未经 CS 标准化, 则为原始收益率
+    raw_returns = np.array([m["label_raw"] for m in meta], dtype=np.float32)
 
     ic_series, ic_summary = compute_ic(preds, raw_returns, dates)
     direction_acc = compute_direction_accuracy(preds, raw_returns)
+    ranking_acc, avg_spread = compute_per_day_ranking_accuracy(preds, raw_returns, dates)
     quantile_returns, avg_returns = compute_quantile_returns(preds, raw_returns, dates)
 
-    print_evaluation(ic_summary, direction_acc, avg_returns)
+    print_evaluation(ic_summary, direction_acc, avg_returns, ranking_acc, avg_spread)
 
     return ic_series, ic_summary, direction_acc, quantile_returns, avg_returns

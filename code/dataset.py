@@ -56,8 +56,9 @@ def cross_sectional_normalize_labels(df):
     g = df.groupby("trade_date")
     mean = g["label"].transform("mean")
     std = g["label"].transform("std")
+    # ddof=1 可能导致单股票截面 std=NaN，用 1 替代避免 NaN
+    std = std.fillna(1.0)
     df["label_cs"] = (df["label"] - mean) / (std + 1e-8)
-    # label_cs 就是截面标准化后的标签，用于训练
     return df
 
 
@@ -100,6 +101,7 @@ def build_sliding_windows(df, stock_codes, feature_cols, seq_len=SEQ_LEN):
         # 提取特征矩阵 (按时间排序)
         feat_mat = stock_data[feature_cols].values.astype(np.float32)  # (T, F)
         labels = stock_data["label_cs"].values.astype(np.float32)      # (T,)
+        raw_labels = stock_data["label_raw"].values.astype(np.float32) # (T,) 原始收益率（用于评估）
         dates = stock_data["trade_date"].values
 
         # 填充 NaN (使用前向填充)
@@ -116,27 +118,50 @@ def build_sliding_windows(df, stock_codes, feature_cols, seq_len=SEQ_LEN):
             w_std = window.std(axis=0, keepdims=True) + 1e-8
             window = (window - w_mean) / w_std
 
+            if np.isnan(window).any() or np.isnan(labels[t]):
+                continue
             X_list.append(window)
             y_list.append(labels[t])
             meta_list.append({
                 "ts_code": code,
                 "trade_date": dates[t],
+                "label_raw": float(raw_labels[t]),  # 原始收益率，用于评估 IC 和方向胜率
             })
 
     X = np.stack(X_list, axis=0)
     y = np.array(y_list, dtype=np.float32)
+    y_dir = np.array([1.0 if m["label_raw"] > 0 else 0.0 for m in meta_list], dtype=np.float32)
 
     print(f"[windows] seq_len={seq_len}, 样本数: {len(X):,}, "
           f"特征维度: ({seq_len}, {n_features})")
-    return X, y, meta_list
+    print(f"[windows] 涨样本比例: {y_dir.mean():.2%}")
+    return X, y, y_dir, meta_list
+
+
+def _check_data_quality(X, y, name=""):
+    """检查数据中是否存在 NaN/Inf"""
+    x_nan = np.isnan(X).sum()
+    x_inf = np.isinf(X).sum()
+    y_nan = np.isnan(y).sum()
+    y_inf = np.isinf(y).sum()
+    total = x_nan + x_inf + y_nan + y_inf
+    if total > 0:
+        print(f"[警告] {name}: X NaN={x_nan}, X Inf={x_inf}, y NaN={y_nan}, y Inf={y_inf}")
+    else:
+        print(f"[数据检查] {name}: 无 NaN/Inf, 正常 ✓")
 
 
 def _ffill_2d(mat):
-    """对 2D 数组沿 axis=0 做前向填充 NaN"""
+    """对 2D 数组沿 axis=0 做前向填充 NaN，开头无法前向填充的用 0 填充"""
     mask = np.isnan(mat)
+    if not mask.any():
+        return mat
     idx = np.where(~mask, np.arange(mask.shape[0])[:, None], 0)
     np.maximum.accumulate(idx, axis=0, out=idx)
-    return mat[idx, np.arange(mask.shape[1])]
+    mat = mat[idx, np.arange(mask.shape[1])]
+    # 开头仍然为 NaN 的位置（无法前向填充）填 0
+    mat = np.nan_to_num(mat, nan=0.0)
+    return mat
 
 
 def split_train_val(X, y, meta, train_end_date, val_start_date):
@@ -172,9 +197,9 @@ def split_train_val(X, y, meta, train_end_date, val_start_date):
 # ============================================================
 class StockDataset(Dataset):
     """
-    股票滑动窗口数据集。
+    股票滑动窗口数据集（用于评估/回测）。
     输入: (seq_len, n_features) 特征窗口
-    输出: 标量预测分数 (截面标准化后的未来收益率)
+    输出: (X, y_reg) 特征和回归标签
     """
 
     def __init__(self, X, y):
@@ -188,17 +213,40 @@ class StockDataset(Dataset):
         return self.X[idx], self.y[idx]
 
 
-def create_dataloaders(X_train, y_train, X_val, y_val, batch_size=BATCH_SIZE):
+class TrainingDataset(StockDataset):
+    """
+    训练用数据集，额外返回方向标签 y_dir。
+    输出: (X, y_reg, y_dir)
+    """
+
+    def __init__(self, X, y_reg, y_dir):
+        super().__init__(X, y_reg)
+        self.y_dir = torch.from_numpy(y_dir).float()
+
+    def __getitem__(self, idx):
+        return self.X[idx], self.y[idx], self.y_dir[idx]
+
+
+def create_dataloaders(X_train, y_train, X_val, y_val, batch_size=BATCH_SIZE,
+                       y_dir_train=None, y_dir_val=None):
     """
     创建训练和验证 DataLoader。
+    如果提供 y_dir，使用 TrainingDataset（含方向标签）。
     """
-    train_dataset = StockDataset(X_train, y_train)
-    val_dataset = StockDataset(X_val, y_val)
+    if y_dir_train is not None:
+        train_dataset = TrainingDataset(X_train, y_train, y_dir_train)
+    else:
+        train_dataset = StockDataset(X_train, y_train)
+
+    if y_dir_val is not None:
+        val_dataset = TrainingDataset(X_val, y_val, y_dir_val)
+    else:
+        val_dataset = StockDataset(X_val, y_val)
 
     train_loader = DataLoader(
         train_dataset,
         batch_size=batch_size,
-        shuffle=True,  # 训练时打乱 (样本间无时序依赖)
+        shuffle=True,
         num_workers=NUM_WORKERS if USE_PARALLEL else 0,
         pin_memory=(DEVICE == "cuda"),
         drop_last=True,
@@ -214,25 +262,48 @@ def create_dataloaders(X_train, y_train, X_val, y_val, batch_size=BATCH_SIZE):
     return train_loader, val_loader
 
 
-def save_dataset(X_train, y_train, X_val, y_val, train_idx, val_idx, meta):
+def save_dataset(X_train, y_train, X_val, y_val, train_idx, val_idx, meta,
+                  y_dir_train=None, y_dir_val=None):
     """保存处理好的数据集"""
     data = {
         "X_train": X_train, "y_train": y_train,
         "X_val": X_val, "y_val": y_val,
         "train_idx": train_idx, "val_idx": val_idx,
         "meta": meta,
+        "pred_len": PRED_LEN,
+        "feature_version": FEATURE_VERSION,
     }
+    if y_dir_train is not None:
+        data["y_dir_train"] = y_dir_train
+        data["y_dir_val"] = y_dir_val
     path = os.path.join(PROCESSED_DIR, "dataset.npz")
     np.savez_compressed(path, **data)
     print(f"[save] 数据集已保存至 {path}")
 
 
 def load_dataset():
-    """加载已处理的数据集"""
+    """加载已处理的数据集, 若 PRED_LEN 不匹配则返回 None 触发重新生成"""
     path = os.path.join(PROCESSED_DIR, "dataset.npz")
     if not os.path.exists(path):
         return None
     data = np.load(path, allow_pickle=True)
+
+    # 检查 PRED_LEN 是否与当前配置一致
+    cached_pred_len = data.get("pred_len", None)
+    if cached_pred_len is not None and cached_pred_len != PRED_LEN:
+        print(f"[load] 缓存 PRED_LEN={cached_pred_len} != 当前配置 {PRED_LEN}, 将重新生成数据集")
+        return None
+
+    # 检查 FEATURE_VERSION 是否与当前配置一致
+    cached_fv = data.get("feature_version", 1)
+    try:
+        current_fv = FEATURE_VERSION
+    except NameError:
+        current_fv = 1
+    if cached_fv != current_fv:
+        print(f"[load] 特征版本不匹配 (缓存={cached_fv}, 当前={current_fv}), 将重新生成数据集")
+        return None
+
     result = {}
     for key in data.files:
         result[key] = data[key]
@@ -250,15 +321,17 @@ def prepare_data(df, stock_codes):
     5. 划分训练/验证集
     6. 保存数据集
 
-    返回: X_train, y_train, X_val, y_val, meta, train_idx, val_idx, feature_cols
+    返回: X_train, y_train, y_dir_train, X_val, y_val, y_dir_val, meta, train_idx, val_idx, feature_cols
     """
     # 检查缓存
     cached = load_dataset()
     if cached is not None:
         meta = cached["meta"]
-        feature_cols = get_feature_columns(pd.DataFrame())  # 不依赖具体数据
-        return (cached["X_train"], cached["y_train"],
-                cached["X_val"], cached["y_val"],
+        feature_cols = get_feature_columns(df)
+        y_dir_train = cached.get("y_dir_train")
+        y_dir_val = cached.get("y_dir_val")
+        return (cached["X_train"], cached["y_train"], y_dir_train,
+                cached["X_val"], cached["y_val"], y_dir_val,
                 meta, cached["train_idx"], cached["val_idx"],
                 feature_cols)
 
@@ -274,14 +347,21 @@ def prepare_data(df, stock_codes):
     print(f"[prepare] 特征列 ({len(feature_cols)}): {feature_cols}")
 
     # 4. 构建滑动窗口
-    X, y, meta = build_sliding_windows(df, stock_codes, feature_cols)
+    X, y, y_dir, meta = build_sliding_windows(df, stock_codes, feature_cols)
 
     # 5. 划分训练/验证集
     X_train, y_train, X_val, y_val, train_idx, val_idx = split_train_val(
         X, y, meta, TRAIN_END, VAL_START
     )
+    y_dir_train = y_dir[train_idx]
+    y_dir_val = y_dir[val_idx]
+
+    # 数据质量检查
+    _check_data_quality(X_train, y_train, "训练集")
+    _check_data_quality(X_val, y_val, "验证集")
 
     # 6. 保存
-    save_dataset(X_train, y_train, X_val, y_val, train_idx, val_idx, meta)
+    save_dataset(X_train, y_train, X_val, y_val, train_idx, val_idx, meta,
+                 y_dir_train, y_dir_val)
 
-    return X_train, y_train, X_val, y_val, meta, train_idx, val_idx, feature_cols
+    return X_train, y_train, y_dir_train, X_val, y_val, y_dir_val, meta, train_idx, val_idx, feature_cols

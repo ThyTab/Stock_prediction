@@ -199,11 +199,10 @@ def compute_atr(df, window=14):
         tr = np.maximum(
             high - low,
             np.maximum(
-                np.abs(high - np.roll(pre_close, 1)),
-                np.abs(low - np.roll(pre_close, 1))
+                np.abs(high - pre_close),
+                np.abs(low - pre_close),
             )
         )
-        tr[0] = high[0] - low[0]  # 第一个值只有当日振幅
 
         # EMA 平滑 TR
         atr = np.zeros_like(tr)
@@ -260,9 +259,9 @@ def compute_momentum_features(df):
 
     for period in [3, 5, 10, 20]:
         df[f"ret_{period}d"] = g["close"].pct_change(period)
-        # 相对于 MA 计算的动量 (更稳健)
-        df[f"ma_ret_{period}d"] = g["close"].transform(
-            lambda x: x / x.shift(period) - 1
+        # 滚动收益率波动 (衡量近期收益的稳定性)
+        df[f"ret_vol_{period}d"] = g["ret_1d"].transform(
+            lambda x: x.rolling(period, min_periods=2).std()
         )
 
     return df
@@ -310,7 +309,8 @@ def add_all_features(df):
 EXCLUDE_COLS = {
     "ts_code", "symbol", "name", "trade_date", "area", "industry",
     "cnspell", "market", "list_date", "act_name", "act_ent_type",
-    "index_code", "con_code", "weight"
+    "index_code", "con_code", "weight",
+    "label", "label_raw", "future_close", "label_cs",
 }
 
 

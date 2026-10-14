@@ -148,12 +148,27 @@ def load_daily_data(trade_dates, stock_codes):
 def load_index_data():
     """
     加载市场指数数据 (上证指数 / 沪深300 / 创业板指)，用于基准对比。
+
+    优先从 processed/ 缓存加载；若缓存不存在则从原始 MARKET_DIR 读取并缓存。
+
     返回 dict: {指数代码: DataFrame}
     """
+    import pickle
+
+    cache_path = os.path.join(PROCESSED_DIR, "index_data.pkl")
+
+    # 1. 优先从缓存加载
+    if os.path.exists(cache_path):
+        with open(cache_path, "rb") as f:
+            indices = pickle.load(f)
+        print(f"[market] 从缓存加载了 {len(indices)} 个指数: {list(indices.keys())}")
+        return indices
+
+    # 2. 从原始目录加载
     index_dir = MARKET_DIR
     indices = {}
     if not os.path.isdir(index_dir):
-        print("[market] 未找到指数数据目录")
+        print("[market] 未找到指数数据目录，且无缓存")
         return indices
 
     for fname in os.listdir(index_dir):
@@ -165,7 +180,12 @@ def load_index_data():
             df = df.sort_values("trade_date").reset_index(drop=True)
             indices[code] = df
 
-    print(f"[market] 加载了 {len(indices)} 个指数: {list(indices.keys())}")
+    # 3. 保存缓存
+    if indices:
+        with open(cache_path, "wb") as f:
+            pickle.dump(indices, f)
+        print(f"[market] 加载了 {len(indices)} 个指数并缓存: {list(indices.keys())}")
+
     return indices
 
 
@@ -264,6 +284,9 @@ def build_dataset():
       stock_list: 过滤后的股票代码列表
       trade_dates: 交易日列表
     """
+    # 缓存指数数据 (独立于 merged_data 缓存, 每次检查)
+    load_index_data()
+
     # 检查缓存
     cache_file = "merged_data.pkl"
     cached = load_processed_data(cache_file)
